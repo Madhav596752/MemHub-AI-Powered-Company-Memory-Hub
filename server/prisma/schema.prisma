@@ -1,0 +1,373 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Company {
+  id        String     @id @default(uuid())
+  name      String
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+  documents Document[]
+  users     User[]
+  // Module 9.4: knowledge-base version. Advanced (atomically, in PostgreSQL) whenever what questions and graph
+  // reads can return for this company has changed. It is part of every knowledge cache key.
+  knowledgeVersion   Int                @default(0)
+  knowledgeChanges   KnowledgeChange[]
+  githubConnection   GitHubConnection?
+  githubRepositories GitHubRepository[]
+}
+
+model User {
+  id        String     @id @default(uuid())
+  name      String
+  email     String     @unique
+  password  String
+  role      Role       @default(MEMBER)
+  companyId String
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+  company   Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  documents Document[] @relation("DocumentUploader")
+  refreshTokens RefreshToken[]
+
+  @@index([companyId])
+}
+
+enum DocumentSource {
+  UPLOAD
+  GITHUB
+  MEETING
+}
+
+model Document {
+  id                 String            @id @default(uuid())
+  companyId          String
+  uploadedBy         String?
+  source             DocumentSource    @default(UPLOAD)
+  sourceType         String?
+  sourceUrl          String?
+  externalId         String?
+  sourceMetadata     Json?
+  githubRepositoryId String?
+  originalName       String
+  fileName           String
+  mimeType           String
+  fileSize           Int
+  cloudinaryUrl      String?
+  cloudinaryPublicId String?
+  extractedText      String
+  contentHash        String?
+  version            Int               @default(1)
+  previousVersionId  String?
+  searchVector       Unsupported("tsvector")?
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+  company            Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  uploader           User?             @relation("DocumentUploader", fields: [uploadedBy], references: [id], onDelete: SetNull, onUpdate: Cascade)
+  githubRepository   GitHubRepository? @relation(fields: [githubRepositoryId], references: [id], onDelete: Cascade)
+  graphIngestion     GraphIngestion?
+  // Meeting intelligence (recordings): one row each per meeting, all removed with the document (ON DELETE CASCADE).
+  transcript         Transcript?
+  summary            MeetingSummary?
+  transcriptionJob   TranscriptionJob?
+  actionItems        ActionItem[]
+
+  @@unique([companyId, source, externalId])
+  @@index([companyId])
+  @@index([companyId, source])
+  @@index([companyId, source, createdAt])
+  @@index([companyId, contentHash])
+  @@index([uploadedBy])
+  @@index([githubRepositoryId])
+  @@index([searchVector], type: Gin)
+}
+
+enum Role {
+  ADMIN
+  MEMBER
+}
+
+// Outcome of the last knowledge-graph processing of a document (NLP -> Neo4j).
+// status: processed | failed | skipped. The graph itself lives in Neo4j; this row only records
+// whether it worked, so failures are visible and can be retried.
+model GraphIngestion {
+  documentId        String    @id
+  companyId         String
+  status            String
+  entityCount       Int       @default(0)
+  relationshipCount Int       @default(0)
+  errorCode         String?
+  pipeline          String?
+  processedAt       DateTime?
+  updatedAt         DateTime  @updatedAt
+  document          Document  @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, status])
+}
+
+// One row per issued refresh token. All tokens of one login share a familyId (= one session).
+// Only a keyed hash of the token is stored (never the token itself). A token is single-use:
+// refreshing marks the row revoked (revokeReason = 'rotated') and creates the next row in the same family.
+// revokeReason: rotated | logout | logout-all | reuse-detected
+model RefreshToken {
+  id           String    @id
+  familyId     String
+  userId       String
+  tokenHash    String    @unique
+  expiresAt    DateTime
+  createdAt    DateTime  @default(now())
+  revokedAt    DateTime?
+  revokeReason String?
+  user         User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([familyId])
+  @@index([expiresAt])
+}
+
+// Module 9.4: one row per knowledge change that is IN FLIGHT (upload, delete, reindex, graph reprocess).
+// While an unexpired row exists the company's knowledge stores (PostgreSQL, ChromaDB, Neo4j) may disagree
+// with each other, so the answer and graph caches are bypassed for that company. The row is removed when the
+// change settles. A crashed process leaves it behind; it simply expires, and the first reader that finds it
+// expired advances the version (the crashed change may have written something) and deletes it.
+model KnowledgeChange {
+  id        String   @id
+  companyId String
+  operation String
+  startedAt DateTime @default(now())
+  expiresAt DateTime
+  company   Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, expiresAt])
+}
+
+// One GitHub PAT connection per company. The token is encrypted with AES-256-GCM before storage
+// (GITHUB_TOKEN_ENCRYPTION_KEY) and cleared on disconnect.
+model GitHubConnection {
+  id                   String             @id @default(uuid())
+  companyId            String             @unique
+  encryptedAccessToken String?
+  status               String             @default("CONNECTED")
+  githubUserId         Int?
+  githubLogin          String?
+  tokenScopes          String?
+  lastValidatedAt      DateTime?
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+  company              Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  repositories         GitHubRepository[]
+}
+
+// A GitHub repository connected to a company for knowledge ingestion.
+model GitHubRepository {
+  id            String            @id @default(uuid())
+  companyId     String
+  connectionId  String?
+  githubRepoId  String
+  name          String
+  owner         String
+  fullName      String
+  repoUrl       String
+  description   String?
+  defaultBranch String
+  isPrivate     Boolean           @default(false)
+  lastSyncedAt  DateTime?
+  syncStatus    String            @default("IDLE")
+  syncError     String?
+  syncStartedAt DateTime?
+  lastSyncStats Json?
+  syncCursor    Json?
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+  company       Company           @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  connection    GitHubConnection? @relation(fields: [connectionId], references: [id], onDelete: SetNull)
+  documents     Document[]
+
+  @@unique([companyId, githubRepoId])
+  @@index([companyId])
+  @@index([connectionId])
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Meeting intelligence. A meeting stays a Document with source = MEETING (see utils/meetings.js); every table below
+// hangs off that document, so deleting the meeting removes all of it (ON DELETE CASCADE) and every query is scoped by
+// companyId. Raw audio/video is NEVER stored in PostgreSQL (see utils/mediaStorage.js); only its storage key lives in
+// Document.sourceMetadata.media.
+// ---------------------------------------------------------------------------------------------------------------
+
+enum JobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum ActionItemStatus {
+  OPEN
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum ActionItemPriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+// Background processing of one meeting recording: transcribe -> store -> summarise/extract -> index -> graph.
+// One row per meeting (documentId is unique): a retry re-uses the row, so a meeting can never be processed twice at once.
+// The worker claims a row atomically (PENDING -> PROCESSING) and keeps heartbeatAt fresh; a PROCESSING row whose heartbeat
+// is old belongs to a crashed process and is put back to PENDING on start-up / by the worker.
+// stageStatus: { transcription, analysis, indexing, graph } each 'ok' | 'failed' | 'skipped'; a failed later stage never
+// removes an earlier result (a stored transcript survives a failed summary or failed indexing).
+model TranscriptionJob {
+  id            String    @id @default(uuid())
+  companyId     String
+  documentId    String    @unique
+  status        JobStatus @default(PENDING)
+  stage         String    @default("queued")
+  progress      Int       @default(0)
+  attempts      Int       @default(0)
+  language      String?
+  remoteJobId   String?
+  reanalyzeMode String?
+  requestedBy   String?
+  errorCode     String?
+  errorMessage  String?
+  stageStatus   Json?
+  lockedAt      DateTime?
+  heartbeatAt   DateTime?
+  startedAt     DateTime?
+  finishedAt    DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  document      Document  @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, status])
+  @@index([status, heartbeatAt])
+}
+
+// Metadata of the transcript. The transcript TEXT is not stored here: it lives once, in Document.extractedText (that is
+// what is chunked and indexed), between bodyStartChar and bodyEndChar. Segments only keep offsets into that text.
+model Transcript {
+  id                  String              @id @default(uuid())
+  documentId          String              @unique
+  companyId           String
+  language            String?
+  durationSec         Float?
+  provider            String
+  model               String?
+  diarizationProvider String?
+  speakerCount        Int                 @default(0)
+  segmentCount        Int                 @default(0)
+  wordCount           Int                 @default(0)
+  bodyStartChar       Int                 @default(0)
+  bodyEndChar         Int                 @default(0)
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+  document            Document            @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  segments            TranscriptSegment[]
+  speakers            MeetingSpeaker[]
+
+  @@index([companyId])
+}
+
+// One timestamped speech segment. document.extractedText.slice(startChar, endChar) is its text.
+model TranscriptSegment {
+  id           String     @id @default(uuid())
+  transcriptId String
+  companyId    String
+  documentId   String
+  idx          Int
+  startSec     Float
+  endSec       Float
+  startChar    Int
+  endChar      Int
+  speakerKey   String?
+  speaker      String?
+  language     String?
+  transcript   Transcript @relation(fields: [transcriptId], references: [id], onDelete: Cascade)
+
+  @@unique([transcriptId, idx])
+  @@index([companyId, documentId, startChar])
+}
+
+// Speaker metadata for a meeting transcript, supporting diarization IDs and user-editable display labels.
+model MeetingSpeaker {
+  id           String     @id @default(uuid())
+  transcriptId String
+  companyId    String
+  documentId   String
+  speakerKey   String
+  label        String
+  segmentCount Int        @default(0)
+  speakingSec  Float      @default(0)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+  transcript   Transcript @relation(fields: [transcriptId], references: [id], onDelete: Cascade)
+
+  @@unique([transcriptId, speakerKey])
+  @@index([companyId, documentId])
+}
+
+// AI summary of one meeting. List columns are JSON arrays of strings; decisions are [{ text, evidence, startSec, speaker }].
+// insights: { topics, people, projects, technologies, unresolvedQuestions, dependencies, risks, projectUpdates, commitments }.
+model MeetingSummary {
+  id               String    @id @default(uuid())
+  documentId       String    @unique
+  companyId        String
+  overview         String
+  executiveSummary String?
+  discussionPoints Json
+  decisions        Json
+  problems         Json
+  solutions        Json
+  announcements    Json
+  pendingTasks     Json
+  nextSteps        Json
+  insights         Json?
+  model            String?
+  version          Int       @default(1)
+  regeneratedBy    String?
+  regeneratedAt    DateTime?
+  generatedAt      DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  document         Document  @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, generatedAt])
+}
+
+// A task found in a meeting. assignee / deadline / project / priority are only set when the transcript states them.
+// evidence is a verbatim quote of the transcript; startSec points at it when the meeting has timestamps.
+model ActionItem {
+  id           String              @id @default(uuid())
+  companyId    String
+  documentId   String
+  description  String
+  assignee     String?
+  deadlineText String?
+  dueDate      DateTime?
+  project      String?
+  priority     ActionItemPriority?
+  status       ActionItemStatus    @default(OPEN)
+  evidence     String?
+  startSec     Float?
+  completedAt  DateTime?
+  createdAt    DateTime            @default(now())
+  updatedAt    DateTime            @updatedAt
+  document     Document            @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, status])
+  @@index([companyId, documentId])
+  @@index([companyId, dueDate])
+  @@index([companyId, assignee])
+  @@index([companyId, priority])
+  @@index([companyId, project])
+}

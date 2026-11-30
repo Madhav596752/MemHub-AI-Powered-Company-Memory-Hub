@@ -1,0 +1,3 @@
+# Only needed when TRANSCRIPTION_PROVIDER=local (runs Whisper on this machine instead of calling Groq).
+-r requirements.txt
+faster-whisper>=1.0
