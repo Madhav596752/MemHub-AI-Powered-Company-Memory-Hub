@@ -23,6 +23,8 @@ process.env.JWT_ACCESS_SECRET = 'pipeline-test-secret'
 // keep the test process alive after the last test (e.g. when REDIS_URL is exported in the developer's shell). These tests do not need Redis.
 delete process.env.REDIS_URL
 process.env.GROQ_API_KEY = 'sk-test-not-a-real-key'
+// The fake LLM in this file only answers questions; the relevancy gate has its own tests (utils/relevanceGate.test.js).
+process.env.DOC_RELEVANCE_ENABLED = 'false'
 process.env.EMBEDDING_SERVICE_TOKEN ||= 'pipeline-test-internal-token'
 delete process.env.RAG_MIN_SCORE
 const REAL_VECTOR_URL = process.env.PIPELINE_REAL_VECTOR_URL || ''
